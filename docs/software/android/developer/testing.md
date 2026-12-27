@@ -1,7 +1,8 @@
 ---
 title: Testing
 sidebar_position: 7
-last_updated: 2026-06-11
+last_updated: 2026-12-23
+description: Testing strategy for the Meshtastic KMP project — test categories, commands, what is not on the Toolchain yet, and CI integration.
 parent: Developer Guide
 ---
 
@@ -9,14 +10,17 @@ parent: Developer Guide
 
 Testing strategy and practices for the Meshtastic KMP project.
 
-## Test Categories
+## Test categories
 
-### KMP Unit Tests (`commonTest`)
+### KMP unit tests (`test`)
 
-Shared tests that run on all platforms:
+Shared tests written once and run on the JVM and as Android host tests. `test` also compiles for iOS, but iOS test execution is disabled, so no iOS test runs. Modules that target `wasmJs` also run it in headless Chrome:
 
-```bash
-./gradlew allTests
+```shell
+./kotlin test -p jvm
+./kotlin test -p android
+# the web target
+./kotlin test -p wasmJs
 ```
 
 - Business logic tests
@@ -24,19 +28,22 @@ Shared tests that run on all platforms:
 - Search/ranking algorithm tests
 - Route serialization tests
 
-### Android Host Tests
+### Android host tests
 
-Android-specific tests that run on JVM:
+Android-specific tests that run on the JVM, in `test@android` or in the Android apps' `test` directories (`apps/android-foss/test`, `apps/android-google/test`):
 
-```bash
-./gradlew test
+```shell
+./kotlin test -p android
+./kotlin test -m android-foss -p android
 ```
 
 - ViewModel tests
 - Repository tests with Room fakes
 - Android-specific integration tests
 
-### Compose UI Tests
+The Toolchain gives these no AGP-merged resources and no libraries' `R` classes, so a test that needs Android resources fails.
+
+### Compose UI tests
 
 Compose Multiplatform UI test framework:
 
@@ -48,55 +55,36 @@ fun myScreenTest() = runComposeUiTest {
 }
 ```
 
-Located in `commonTest` or `jvmTest` source sets.
+Located in `test` or `test@jvm`.
 
-### Screenshot Tests
+### Screenshot tests, store screenshots and baseline profiles
 
-Uses Android Gradle Plugin's native (layoutlib) screenshot testing framework, split across two modules:
+`./kotlin test -m screenshot-tests` renders each shared preview on the Compose Desktop test host and compares it with a golden under `screenshot-tests/goldens/`. The renders use bundled Roboto and Roboto Mono (`screenshot-tests/testResources/fonts`), a pinned clock and UTC, so the goldens are the same on every host (CJK and emoji text falls back to the system's `fonts-noto-cjk` and `fonts-noto-color-emoji`, which a recording host needs); they are compared on Linux only (CI compares them in the `test` job's `./kotlin test -p jvm`, on Linux), and other hosts skip the compare unless `SCREENSHOTS_ANY_OS=1`. Re-record on Linux with `SCREENSHOTS_RECORD=1 ./kotlin test -m screenshot-tests`, then refresh the doc-image copies in `docs/assets/screenshots/` in a second run, `SCREENSHOTS_EXPORT_DOCS=1 ./kotlin test -m screenshot-tests --include-classes='*ExportDocsScreenshotsTest'`.
 
-- **`:screenshot-tests`** — the **visual-regression gate**. CI runs `validateDebugScreenshotTest` on it; reframing one of these baselines is a real diff to review. Holds atomic, dual-purpose components.
-- **`:docs-screenshots`** — **generate-only**, *not* validated in CI. Holds doc-framed compositions whose framing is tuned for the docs site, so reframing a doc image never churns the regression gate.
+`store-screenshots.yml` captures the store screenshots from the real debug apps on emulators (`store-screenshots/capture-android.sh`). `scheduled-baseline.yml` regenerates the baseline profile both release APKs ship, `androidApp/src/main/generated/baselineProfiles/baseline-prof.txt`, daily: `scripts/baseline-profile.sh` cold-starts an unobfuscated release build on an API 34 emulator and dumps the profile ART recorded, then the workflow opens a PR when it changed. `docs/assets/screenshots/README.md` describes the screenshot layout.
 
-```bash
-./gradlew :screenshot-tests:updateDebugScreenshotTest    # record regression goldens
-./gradlew :screenshot-tests:validateDebugScreenshotTest  # compare against goldens (CI gate)
-./gradlew :docs-screenshots:updateDebugScreenshotTest    # record doc-framed composition images
-./gradlew :screenshot-tests:copyDocsScreenshots          # copy doc images from BOTH modules into docs/assets
-```
+### SDK session tests
 
-Rendering is host-deterministic here (layoutlib): a local `update` produces references byte-identical to CI, so locally-recorded goldens pass `validate`. See `docs/assets/screenshots/README.md` for which module a new screenshot belongs in.
+`core:data`'s JVM tests drive the [meshtastic-sdk](https://github.com/meshtastic/meshtastic-sdk) session the app runs on every link. They replay the two-stage PhoneAPI handshake and use a loopback TCP peer to check the session stream, the Room snapshot, the NodeDB refresh and stale-session rejection. `SdkTcpRoomTest` can run its snapshot test against a real radio: set `MESHTASTIC_SDK_TCP_HOST` (and `MESHTASTIC_SDK_TCP_PORT`, 4403 by default) and run `./kotlin test -m data -p jvm --include-classes='*SdkTcpRoomTest'`.
 
-### Baseline Profile / Startup Performance
+To build against unreleased SDK code, dispatch the SDK's [`snapshot.yml`](https://github.com/meshtastic/meshtastic-sdk/blob/main/.github/workflows/snapshot.yml) on its branch and set `meshtastic-sdk` in `gradle/libs.versions.toml` to the `-SNAPSHOT` version it publishes; Central's snapshot repository must be declared under `repositories:` in `project.yaml`.
 
-The `:baselineprofile` module (#5735) generates a [Baseline Profile](https://developer.android.com/topic/performance/baselineprofiles/overview) for `:androidApp`, AOT-compiling the hot startup paths so ART doesn't pay the JIT cost on first launch. It targets the **google** flavor (the variant most users run).
+## Test organization
 
-The Macrobenchmark generator (`BaselineProfileGenerator`) and the before/after benchmark (`StartupBenchmark`) live in `baselineprofile/src/main/kotlin/org/meshtastic/baselineprofile/`. Both run on a device/emulator:
-
-```bash
-./gradlew :androidApp:generateGoogleReleaseBaselineProfile   # Generate the profile (commit the output)
-./gradlew :androidApp:benchmarkGoogleReleaseBaselineProfile  # Quantify the cold-start win
-```
-
-The generated profile is merged into `androidApp/src/google/generated/baselineProfiles/` and packaged into release builds via `androidx.profileinstaller`.
-
-> ⚠️ **Warning:** The journey currently covers cold start only (launch → first frame), because CI has no paired radio. Post-connection screens (node list, map, message thread) are not yet AOT-compiled; extend the journey once a fake transport or connected device is wired into the harness.
-
-## Test Organization
-
-```
-feature/my-feature/src/
-├── commonTest/kotlin/org/meshtastic/feature/myfeature/
+```text
+feature/my-feature/
+├── test/org/meshtastic/feature/myfeature/
 │   ├── MyBusinessLogicTest.kt
 │   └── MyModelTest.kt
-└── jvmTest/kotlin/org/meshtastic/feature/myfeature/
+└── test@jvm/org/meshtastic/feature/myfeature/
     └── MyDesktopSpecificTest.kt
 ```
 
-## Testing Guidelines
+## Testing guidelines
 
 ### DO
 
-- Write tests in `commonTest` when possible (runs everywhere)
+- Write tests in `test` when possible (runs on the JVM and as an Android host test)
 - Test business logic independently from UI
 - Use fakes/stubs instead of mocks where practical
 - Test edge cases: empty states, error states, boundary values
@@ -110,30 +98,34 @@ feature/my-feature/src/
 - Don't use `Thread.sleep` — use coroutine test dispatchers
 - Don't rely on test execution order
 
-## Running Tests
+## Running tests
 
-```bash
-# All KMP tests
-./gradlew allTests
+```shell
+# All tests
+./kotlin test -p jvm -p android
 
 # Specific module
-./gradlew :feature:docs:allTests
+./kotlin test -m docs -p jvm
 
 # Code quality
-./gradlew spotlessCheck detekt
+./kotlin check detekt lint
 
 # Full verification
-./gradlew spotlessCheck detekt kmpSmokeCompile test allTests
+./kotlin do lintFormat
+./kotlin check detekt lint
+./kotlin build -p jvm -p android -p iosSimulatorArm64
+./kotlin test -p jvm -p android
 ```
 
-## CI Integration
+## CI integration
 
 Tests run automatically on:
-- Pull request creation/update
-- Push to `main`
-- Pre-release validation
+- Pull requests whose changes match the `android`, `desktop` or `web` path filter (`pull-request.yml`)
+- The merge queue (`merge-queue.yml`)
+- Pushes to `main` (`main-check.yml`)
 
-CI runs on GitHub-hosted Ubuntu 24.04 runners (most jobs use the `ubuntu-24.04-arm` ARM runners, a few use `ubuntu-24.04`) with JDK 25 and Gradle caching.
+Each of these calls `reusable-check.yml`, whose `test` and `android` jobs run `./kotlin test` for jvm and android. CI fails on Kotlin compiler warnings, so fix any your change adds.
 
----
+The web target's jobs are in `reusable-check.yml` too: `web-check` builds and smoke-tests the web app and runs most wasmJs tests, and `web-tests` runs the core modules' wasmJs tests. A pull request runs both when its changes match the `web` path filter, `main` runs both, and the merge queue runs `web-tests` only.
 
+Single-runner jobs in `reusable-check.yml` run on the pinned Ubuntu LTS x64 label with the Toolchain's caches. One job uses a matrix: `build-desktop` runs across macOS, Windows and Linux x64 and arm64, on the labels its own matrix lists. Flatpak verification is its own workflow, `verify-flatpak.yml`, which is not ported to the Toolchain and fails by design. The pinned Ubuntu LTS arm label and the container-backed `ubuntu-slim` runners carry the lightweight jobs. `.skills/testing-ci/SKILL.md` has the four-tier rule.
